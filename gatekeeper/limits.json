@@ -1,0 +1,6 @@
+{
+  "openai":     { "per_minute": { "requests": 500, "tokens": 200000 } },
+  "elevenlabs": { "per_minute": { "characters": 10000 }, "concurrent": 3 },
+  "deepgram":   { "concurrent": 20 },
+  "tavily":     { "per_minute": { "requests": 60 } }
+}
