@@ -3,7 +3,6 @@ const express = require("express");
 const twilio = require("twilio");
 const axios = require("axios");
 const WebSocket = require("ws");
-const neo4j = require("neo4j-driver");
 const multer = require("multer");
 const pdfParse = require("pdf-parse");
 const path = require("path");
@@ -47,220 +46,6 @@ const upload = multer({
       : cb(new Error("Only PDF files are allowed"));
   },
 });
-
-// ============================================================
-// NEO4J AURA — GRAPH MEMORY
-// ============================================================
-
-let _neo4jDriver = null;
-
-function getDriver() {
-  if (!_neo4jDriver) {
-    // Neo4j Aura connection URIs start with neo4j+s:// (encrypted)
-    // Set NEO4J_URI to your Aura instance URI, e.g.:
-    //   neo4j+s://<instance-id>.databases.neo4j.io
-    const uri  = process.env.NEO4J_URI;
-    const user = process.env.NEO4J_USER || "neo4j";
-    const pass = process.env.NEO4J_PASS;
-
-    if (!uri || !pass) {
-      throw new Error(
-        "NEO4J_URI and NEO4J_PASS must be set for Neo4j Aura. " +
-        "Your Aura URI looks like: neo4j+s://<id>.databases.neo4j.io"
-      );
-    }
-
-// AFTER (fixed)
-_neo4jDriver = neo4j.driver(
-  uri,
-  neo4j.auth.basic(user, pass)
-);
-    console.log("🧠 Neo4j Aura driver →", uri);
-  }
-  return _neo4jDriver;
-}
-
-async function cypher(query, params = {}) {
-  const session = getDriver().session();
-  try {
-    const result = await session.run(query, params);
-    return result.records;
-  } catch (err) {
-    console.error("Neo4j cypher error:", err.message);
-    return [];
-  } finally {
-    await session.close();
-  }
-}
-
-async function initGraphSchema() {
-  try {
-    await cypher(`CREATE INDEX caller_phone IF NOT EXISTS FOR (c:Caller) ON (c.phone)`);
-    await cypher(`CREATE INDEX entity_name  IF NOT EXISTS FOR (e:Entity) ON (e.name)`);
-    await cypher(`CREATE INDEX kb_doc_id    IF NOT EXISTS FOR (k:KBDocument) ON (k.articleId)`);
-    console.log("🧠 Neo4j Aura schema ready");
-  } catch (err) {
-    console.warn("Neo4j schema init:", err.message);
-  }
-}
-
-async function upsertCaller(phone) {
-  await cypher(
-    `MERGE (c:Caller { phone: $phone })
-     ON CREATE SET c.firstSeen = datetime(), c.lastSeen = datetime()
-     ON MATCH  SET c.lastSeen  = datetime()`,
-    { phone }
-  );
-}
-
-// ============================================================
-// NEO4J AURA — KB DOCUMENT GRAPH STORAGE
-// ============================================================
-
-async function saveKBDocument({ articleId, title, filename, chunkIndex, totalChunks }) {
-  await cypher(
-    `MERGE (k:KBDocument { articleId: $articleId })
-     SET k.title = $title,
-         k.filename = $filename,
-         k.chunkIndex = $chunkIndex,
-         k.totalChunks = $totalChunks,
-         k.createdAt = datetime()`,
-    { articleId: String(articleId), title, filename, chunkIndex, totalChunks }
-  );
-}
-
-async function linkCallerToKBDoc(phone, articleId, question) {
-  await cypher(
-    `MATCH (c:Caller { phone: $phone })
-     MATCH (k:KBDocument { articleId: $articleId })
-     MERGE (c)-[r:USED_KB_DOC]->(k)
-     ON CREATE SET r.firstUsed = datetime(), r.count = 1, r.sampleQuestion = $question
-     ON MATCH  SET r.lastUsed  = datetime(), r.count = r.count + 1`,
-    { phone, articleId: String(articleId), question }
-  );
-}
-
-async function saveKBMemory(phone, callId, question, articleIds) {
-  if (!articleIds.length) return;
-  await cypher(
-    `MATCH (c:Caller { phone: $phone })
-     CREATE (m:Memory {
-       text: $text,
-       timestamp: datetime(),
-       callId: $callId,
-       source: 'zendesk_kb'
-     })
-     CREATE (c)-[:HAS_MEMORY]->(m)`,
-    {
-      phone,
-      callId,
-      text: `KB lookup: "${question}" → matched ${articleIds.length} article(s)`,
-    }
-  );
-  for (const id of articleIds) {
-    await linkCallerToKBDoc(phone, id, question).catch(e =>
-      console.warn("linkCallerToKBDoc error:", e.message)
-    );
-  }
-}
-
-// ============================================================
-// MEMORY — EXTRACT + SAVE + RECALL (now using OpenAI)
-// ============================================================
-
-async function extractMemory(userText, assistantText) {
-  const prompt =
-    `You are an entity extractor for a knowledge graph memory system.\n` +
-    `Given this phone call exchange:\n` +
-    `USER: ${userText}\n` +
-    `ASSISTANT: ${assistantText}\n\n` +
-    `Return ONLY valid JSON — no markdown, no extra text:\n` +
-    `{\n` +
-    `  "summary": "<one sentence capturing the key fact, preference, or info shared>",\n` +
-    `  "entities": [\n` +
-    `    { "name": "<canonical lowercase name>", "type": "<Person|Place|Topic|Preference|Fact>" }\n` +
-    `  ]\n` +
-    `}\n` +
-    `If nothing memorable was said, return { "summary": "", "entities": [] }.`;
-
-  try {
-    const response = await openai.chat.completions.create({
-      model: OPENAI_MODEL,
-      messages: [{ role: "user", content: prompt }],
-      temperature: 0,
-      max_tokens: 300,
-      response_format: { type: "json_object" },
-    });
-    const raw = response.choices[0].message.content.trim();
-    return JSON.parse(raw);
-  } catch (err) {
-    console.warn("Memory extraction skipped:", err.message);
-    return { summary: "", entities: [] };
-  }
-}
-
-async function saveMemory(phone, callId, userText, assistantText) {
-  const { summary, entities } = await extractMemory(userText, assistantText);
-  if (!summary) return;
-
-  console.log(`🧠 Saving memory [${phone}]:`, summary);
-
-  await cypher(
-    `MATCH (c:Caller { phone: $phone })
-     CREATE (m:Memory { text: $summary, timestamp: datetime(), callId: $callId, source: 'conversation' })
-     CREATE (c)-[:HAS_MEMORY]->(m)`,
-    { phone, summary, callId }
-  );
-
-  for (const ent of entities) {
-    if (!ent.name?.trim()) continue;
-    await cypher(
-      `MATCH (c:Caller { phone: $phone })
-       MERGE (e:Entity { name: $name }) ON CREATE SET e.type = $type
-       MERGE (c)-[:MENTIONED]->(e)
-       WITH c, e
-       MATCH (m:Memory { callId: $callId }) WHERE (c)-[:HAS_MEMORY]->(m)
-       MERGE (m)-[:INVOLVES]->(e)`,
-      { phone, name: ent.name.toLowerCase(), type: ent.type || "Topic", callId }
-    );
-  }
-}
-
-async function recallMemory(phone) {
-  const [memRecs, entRecs, kbRecs] = await Promise.all([
-    cypher(
-      `MATCH (c:Caller { phone: $phone })-[:HAS_MEMORY]->(m:Memory)
-       RETURN m.text AS text ORDER BY m.timestamp DESC LIMIT 12`,
-      { phone }
-    ),
-    cypher(
-      `MATCH (c:Caller { phone: $phone })-[:MENTIONED]->(e:Entity)
-       RETURN e.name AS name, e.type AS type LIMIT 25`,
-      { phone }
-    ),
-    cypher(
-      `MATCH (c:Caller { phone: $phone })-[:USED_KB_DOC]->(k:KBDocument)
-       RETURN k.title AS title, k.filename AS filename ORDER BY k.createdAt DESC LIMIT 5`,
-      { phone }
-    ),
-  ]);
-
-  const memories = memRecs.map(r => r.get("text")).filter(Boolean);
-  const entities = entRecs.map(r => `${r.get("name")} (${r.get("type")})`).filter(Boolean);
-  const kbDocs   = kbRecs.map(r => r.get("title")).filter(Boolean);
-
-  if (!memories.length && !entities.length && !kbDocs.length) return null;
-
-  let ctx = "=== Caller long-term memory (from knowledge graph) ===\n";
-  if (entities.length) ctx += `Known interests/entities: ${entities.join(", ")}\n`;
-  if (kbDocs.length)   ctx += `Previously accessed KB docs: ${kbDocs.join(", ")}\n`;
-  if (memories.length) {
-    ctx += "Recent conversation memories (newest first):\n";
-    memories.forEach((m, i) => { ctx += `  ${i + 1}. ${m}\n`; });
-  }
-  ctx += "=== Use this to personalise your response ===";
-  return ctx;
-}
 
 // ============================================================
 // ZENDESK KB — FETCH ARTICLES FOR VOICE AI
@@ -394,14 +179,6 @@ app.post("/api/upload-pdf", upload.single("pdf"), async (req, res) => {
 
       const article = await pushArticleToZendesk(articleTitle, chunks[i]);
 
-      await saveKBDocument({
-        articleId:   article.id,
-        title:       article.title,
-        filename:    req.file.originalname,
-        chunkIndex:  i,
-        totalChunks: chunks.length,
-      });
-
       articles.push({
         id:    article.id,
         title: article.title,
@@ -518,11 +295,10 @@ async function tavilySearch(query) {
 // OPENAI CHAT (replaces askOllama)
 // ============================================================
 
-async function askOpenAI(history, searchCtx, memoryCtx, zendeskCtx) {
+async function askOpenAI(history, searchCtx, zendeskCtx) {
   try {
     // Build system message with optional context injected
     let systemContent = history[0].content;
-    if (memoryCtx)  systemContent += "\n\n" + memoryCtx;
     if (zendeskCtx) systemContent += "\n\n" + zendeskCtx;
 
     const base = [{ role: "system", content: systemContent }, ...history.slice(1)];
@@ -559,15 +335,14 @@ async function askOpenAI(history, searchCtx, memoryCtx, zendeskCtx) {
 }
 
 // ============================================================
-// MAIN AGENT — memory + KB + web + LLM all wired together
+// MAIN AGENT — KB + web + LLM all wired together
 // ============================================================
 
-async function agentReply(history, callerPhone, callId) {
+async function agentReply(history) {
   const lastUser = [...history].reverse().find(m => m.role === "user");
   const query    = lastUser?.content || "";
 
-  const [memoryCtx, needsWeb, zendeskResult] = await Promise.all([
-    callerPhone ? recallMemory(callerPhone) : Promise.resolve(null),
+  const [needsWeb, zendeskResult] = await Promise.all([
     shouldSearch(query),
     fetchZendeskArticles(query),
   ]);
@@ -576,25 +351,11 @@ async function agentReply(history, callerPhone, callId) {
 
   const searchCtx = needsWeb ? await tavilySearch(query) : null;
 
-  if (memoryCtx)  console.log("🧠 Memory recalled for", callerPhone);
   if (zendeskCtx) console.log("📚 Zendesk KB context injected");
   if (searchCtx)  console.log("🌐 Web context injected");
   if (!needsWeb)  console.log("💡 Answering from OpenAI knowledge (Tavily skipped)");
 
-  const reply = await askOpenAI(history, searchCtx, memoryCtx, zendeskCtx);
-
-  if (callerPhone && query && reply) {
-    saveMemory(callerPhone, callId, query, reply).catch(e =>
-      console.warn("saveMemory error:", e.message)
-    );
-    if (articleIds.length) {
-      saveKBMemory(callerPhone, callId, query, articleIds).catch(e =>
-        console.warn("saveKBMemory error:", e.message)
-      );
-    }
-  }
-
-  return reply;
+  return askOpenAI(history, searchCtx, zendeskCtx);
 }
 
 // ============================================================
@@ -621,11 +382,8 @@ app.post("/api/call", async (req, res) => {
 
 app.all("/api/twilio-answer", (req, res) => {
   const host        = process.env.NGROK_URL.replace("https://", "");
-  const callerPhone = req.body.From || req.query.From || "";
   res.type("text/xml").send(
-    `<Response><Connect><Stream url="wss://${host}/media-stream">` +
-    `<Parameter name="callerPhone" value="${callerPhone}"/>` +
-    `</Stream></Connect></Response>`
+    `<Response><Connect><Stream url="wss://${host}/media-stream"/></Connect></Response>`
   );
 });
 
@@ -637,94 +395,6 @@ app.post("/api/twilio-status", (req, res) => {
 });
 
 // ============================================================
-// REST — MEMORY & GRAPH INSPECTION
-// ============================================================
-
-app.get("/api/memory/:phone", async (req, res) => {
-  const phone = decodeURIComponent(req.params.phone);
-  const [memRecs, entRecs, kbRecs] = await Promise.all([
-    cypher(
-      `MATCH (c:Caller { phone: $p })-[:HAS_MEMORY]->(m:Memory)
-       RETURN m.text AS text, m.timestamp AS ts, m.callId AS callId, m.source AS source
-       ORDER BY m.timestamp DESC LIMIT 30`,
-      { p: phone }
-    ),
-    cypher(
-      `MATCH (c:Caller { phone: $p })-[:MENTIONED]->(e:Entity)
-       RETURN e.name AS name, e.type AS type`,
-      { p: phone }
-    ),
-    cypher(
-      `MATCH (c:Caller { phone: $p })-[r:USED_KB_DOC]->(k:KBDocument)
-       RETURN k.title AS title, k.filename AS filename, r.count AS count, r.sampleQuestion AS question
-       ORDER BY r.count DESC`,
-      { p: phone }
-    ),
-  ]);
-  res.json({
-    phone,
-    memories: memRecs.map(r => ({
-      text:   r.get("text"),
-      callId: r.get("callId"),
-      source: r.get("source"),
-    })),
-    entities: entRecs.map(r => ({ name: r.get("name"), type: r.get("type") })),
-    kbDocs:   kbRecs.map(r => ({
-      title:    r.get("title"),
-      filename: r.get("filename"),
-      count:    r.get("count"),
-      question: r.get("question"),
-    })),
-  });
-});
-
-app.delete("/api/memory/:phone", async (req, res) => {
-  const phone = decodeURIComponent(req.params.phone);
-  await cypher(
-    `MATCH (c:Caller { phone: $p })-[:HAS_MEMORY]->(m:Memory) DETACH DELETE m`,
-    { p: phone }
-  );
-  res.json({ success: true, cleared: phone });
-});
-
-app.get("/api/graph", async (req, res) => {
-  const recs = await cypher(
-    `MATCH (c:Caller)-[r]->(n)
-     RETURN c.phone AS caller, type(r) AS rel,
-            labels(n)[0] AS nodeType,
-            CASE labels(n)[0]
-              WHEN 'Memory'     THEN n.text
-              WHEN 'Entity'     THEN n.name
-              WHEN 'KBDocument' THEN n.title
-              ELSE toString(n)
-            END AS value
-     LIMIT 200`
-  );
-  res.json(recs.map(r => ({
-    caller: r.get("caller"),
-    rel:    r.get("rel"),
-    type:   r.get("nodeType"),
-    value:  r.get("value"),
-  })));
-});
-
-app.get("/api/kb-documents", async (req, res) => {
-  const recs = await cypher(
-    `MATCH (k:KBDocument)
-     RETURN k.articleId AS articleId, k.title AS title,
-            k.filename AS filename, k.chunkIndex AS chunkIndex,
-            k.totalChunks AS totalChunks, k.createdAt AS createdAt
-     ORDER BY k.createdAt DESC LIMIT 100`
-  );
-  res.json(recs.map(r => ({
-    articleId:   r.get("articleId"),
-    title:       r.get("title"),
-    filename:    r.get("filename"),
-    chunkIndex:  r.get("chunkIndex"),
-    totalChunks: r.get("totalChunks"),
-  })));
-});
-
 app.get("/api/search", async (req, res) => {
   const { q } = req.query;
   if (!q) return res.status(400).json({ error: "q required" });
@@ -811,7 +481,6 @@ wss.on("connection", (ws) => {
   let isProcessing = false;
   let greetingDone = false;
   let lastTurnAt   = 0;
-  let callerPhone  = null;
   const callId     = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const gate       = { ignoreUntil: 0 };
   const COOLDOWN   = 1000;
@@ -821,11 +490,9 @@ wss.on("connection", (ws) => {
       role: "system",
       content:
         "You are a helpful AI assistant on a phone call. " +
-        "You have access to long-term graph memory about this caller, " +
         "a company knowledge base (Zendesk KB), and occasionally live web search results. " +
         "Always answer from your own knowledge first. " +
         "Use KB articles when they are explicitly provided — they are the most authoritative source for company/product questions. " +
-        "Use memory to personalise answers and reference past conversations when relevant. " +
         "Keep answers to 2–4 spoken sentences. Never say you lack real-time data.",
     },
   ];
@@ -862,7 +529,7 @@ wss.on("connection", (ws) => {
       try {
         if (history.length > 21) history.splice(1, history.length - 21);
         history.push({ role: "user", content: tx });
-        const reply = await agentReply(history, callerPhone, callId);
+        const reply = await agentReply(history);
         await sendVoice(ws, streamSid, reply, history, gate);
         lastTurnAt = Date.now();
       } finally {
@@ -880,11 +547,8 @@ wss.on("connection", (ws) => {
     switch (msg.event) {
       case "start": {
         streamSid   = msg.start.streamSid;
-        callerPhone = msg.start?.customParameters?.callerPhone || null;
 
-        console.log(`🆔 callId: ${callId} | caller: ${callerPhone || "unknown"}`);
-        if (callerPhone) upsertCaller(callerPhone).catch(console.warn);
-
+        console.log(`🆔 callId: ${callId}`);
         try {
           const slot = await gk.acquire("deepgram", {}, { lease: true });
           if (slot.lease_id) {
@@ -901,20 +565,11 @@ wss.on("connection", (ws) => {
         deepgramWs   = setupDeepgram();
         greetingDone = false;
 
-        const isReturning = callerPhone
-          ? ((await cypher(
-              `MATCH (c:Caller { phone: $p })-[:HAS_MEMORY]->(m) RETURN count(m) AS n`,
-              { p: callerPhone }
-            ))[0]?.get("n")?.toNumber() ?? 0) > 0
-          : false;
-
         setTimeout(async () => {
           try {
             await sendVoice(
               ws, streamSid,
-              isReturning
-                ? "Welcome back! I remember our previous chats. What can I help you with today?"
-                : "Hello! I'm your AI assistant with a knowledge base, live web search, and memory. Ask me anything!",
+              "Hello! I'm your AI assistant with a knowledge base and live web search. Ask me anything!",
               history, gate
             );
           } catch (e) {
@@ -928,6 +583,8 @@ wss.on("connection", (ws) => {
       }
 
       case "media":
+        ws.n = (ws.n || 0) + 1;
+        if (ws.n % 100 === 1) console.log("audio packets:", ws.n, "DG state:", deepgramWs?.readyState);
         if (deepgramWs?.readyState === WebSocket.OPEN)
           deepgramWs.send(Buffer.from(msg.media.payload, "base64"));
         break;
@@ -950,9 +607,7 @@ const server = app.listen(PORT, async () => {
   console.log(`🔗  Ngrok     : ${process.env.NGROK_URL}`);
   console.log(`🤖  OpenAI    : ${process.env.OPENAI_API_KEY   ? "✅ " + OPENAI_MODEL  : "❌ missing OPENAI_API_KEY"}`);
   console.log(`🔍  Tavily    : ${process.env.TAVILY_API_KEY   ? "✅"                  : "❌ missing"}`);
-  console.log(`🧠  Neo4j     : ${process.env.NEO4J_URI        || "❌ missing NEO4J_URI (Aura)"}`);
   console.log(`📚  Zendesk   : ${process.env.ZENDESK_SUBDOMAIN ? "✅ " + process.env.ZENDESK_SUBDOMAIN : "❌ not configured"}`);
-  await initGraphSchema();
 });
 
 server.on("upgrade", (req, socket, head) => {

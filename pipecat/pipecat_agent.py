@@ -7,8 +7,6 @@ import json
 import logging
 import os
 from urllib.parse import urlparse
-from xml.sax.saxutils import quoteattr
-
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from twilio.base.exceptions import TwilioRestException
@@ -41,7 +39,6 @@ from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 import gk
-import memory
 from limits_processor import Gate, Meter
 from search import SEARCH_TOOL_DESCRIPTION, SYSTEM_PROMPT, tavily_search
 
@@ -68,11 +65,6 @@ def _twilio_client() -> TwilioClient:
             ),
         )
     return TwilioClient(sid, _env("TWILIO_AUTH_TOKEN"))
-
-
-@app.on_event("startup")
-async def _startup():
-    await memory.init_schema()
 
 
 # ---------- Twilio REST (same as your JS routes) ----------
@@ -104,24 +96,13 @@ async def make_call(body: dict):
 
 @app.api_route("/api/twilio-answer", methods=["GET", "POST"])
 async def twilio_answer(request: Request):
-    form = await request.form()
-    # Bug fix vs JS: on OUTBOUND calls `From` is your Twilio number, so memory was keyed to
-    # the wrong person. The human is `To` there.
-    outbound = str(form.get("Direction", "")).startswith("outbound")
-    caller = form.get("To") if outbound else form.get("From")
     parsed = urlparse(_env("PUBLIC_URL"))
     host = parsed.netloc or parsed.path.split("/")[0]
     twiml = (
         f'<Response><Connect><Stream url="wss://{host}/ws">'
-        f"<Parameter name=\"callerPhone\" value={quoteattr(str(caller or ''))}/>"
         f"</Stream></Connect></Response>"
     )
     return Response(content=twiml, media_type="text/xml")
-
-
-@app.get("/api/memory/{phone}")
-async def get_memory(phone: str):
-    return {"phone": phone, "context": await memory.recall(phone)}
 
 
 # ---------- WebSocket: one bot per call ----------
@@ -147,7 +128,6 @@ async def ws_endpoint(websocket: WebSocket):
             websocket,
             stream_sid=start["streamSid"],
             call_sid=start["callSid"],
-            phone=(start.get("customParameters") or {}).get("callerPhone") or None,
         )
     finally:
         for task in keepers:
@@ -156,11 +136,7 @@ async def ws_endpoint(websocket: WebSocket):
             await gk.release(name, lease_id)
 
 
-async def run_bot(websocket: WebSocket, stream_sid: str, call_sid: str, phone: str | None):
-    if phone:
-        await memory.upsert_caller(phone)
-    memory_ctx = await memory.recall(phone) if phone else None
-
+async def run_bot(websocket: WebSocket, stream_sid: str, call_sid: str):
     transport = FastAPIWebsocketTransport(
         websocket=websocket,
         params=FastAPIWebsocketParams(
@@ -213,7 +189,7 @@ async def run_bot(websocket: WebSocket, stream_sid: str, call_sid: str, phone: s
     ])
 
     context = LLMContext(
-        messages=[{"role": "system", "content": SYSTEM_PROMPT + (memory_ctx or "")}],
+        messages=[{"role": "system", "content": SYSTEM_PROMPT}],
         tools=tools,
     )
     # Pipecat 1.x: VAD + smart-turn live on the user aggregator, not the transport.
@@ -253,23 +229,12 @@ async def run_bot(websocket: WebSocket, stream_sid: str, call_sid: str, phone: s
 
     @transport.event_handler("on_client_connected")
     async def _connected(transport, client):
-        greeting = (
-            "Welcome the caller back warmly, mention you remember past chats, ask how you can help."
-            if memory_ctx
-            else "Greet the caller, say you can answer questions and look things up live, ask what they'd like to know."
-        )
+        greeting = "Greet the caller, say you can answer questions and look things up live, ask what they'd like to know."
         context.add_message({"role": "system", "content": greeting})
         await task.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
     async def _disconnected(transport, client):
-        turns = [
-            (m["role"], m["content"])
-            for m in context.messages
-            if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str) and m["content"]
-        ]
-        if phone:
-            asyncio.create_task(memory.save_call_memory(phone, call_sid, turns))
         await task.cancel()
 
     await PipelineRunner(handle_sigint=False).run(task)
